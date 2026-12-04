@@ -54,7 +54,7 @@ jobs:
       - name: Determine version and build number
         run: |
           set -euo pipefail
-          BUILD_NUM="${{ [invalid URL]_number }}"
+          BUILD_NUM="${{ github.run_number }}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             INPUT_VER="${{ inputs.version }}"
             if [ -n "$INPUT_VER" ]; then
@@ -143,7 +143,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v${VERSION}"
-          NOTES="Ad-hoc signed build for personal use. After dragging [invalid URL] into /Applications, run: \`xattr -cr /Applications/Stand[invalid URL]\`"
+          NOTES="Ad-hoc signed build for personal use. After dragging StandLock.app into /Applications, run: \`xattr -cr /Applications/StandLock.app\`"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" \
               "StandLock-${VERSION}.dmg" \
