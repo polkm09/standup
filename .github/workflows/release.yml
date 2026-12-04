@@ -4,20 +4,27 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 1.0.0，留空则自动使用 0.0.<run_number>）"
+        required: false
+        default: ""
+      create_release:
+        description: "是否同时发布到 GitHub Releases"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
 
-# Deliberately keyed on the repository, not the ref: the point is to stop two
-# different tags racing each other in the tap, and a per-ref group would give
-# them separate lanes and no serialisation at all.
 concurrency:
   group: release
   cancel-in-progress: false
 
 env:
   SCHEME: StandLock
-  TEAM_ID: F475N5N7V6
 
 jobs:
   test:
@@ -44,68 +51,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Extract version from tag
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-
-      - name: Determine build number
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
+      - name: Determine version and build number
         run: |
           set -euo pipefail
-          BUILD_NUM="${{ github.run_number }}"
-
-          # Sparkle decides whether an update is newer by comparing this
-          # number, so it must never go backwards or repeat. run_number has
-          # matched the shipped build since v0.2.2 (9) through v0.3.0 (16),
-          # but it restarts if this workflow is renamed or recreated, which
-          # would strand every existing install on the version it has. Refuse
-          # to build rather than publish an update nobody can receive.
-          # Re-running a failed run keeps the same run_number but the release,
-          # and its appcast, may already be published -- comparing against it
-          # would compare this build against itself and never pass. Skip only
-          # on an actual re-run: run_attempt alone is not enough (the release
-          # may not exist yet), and an existing release alone is not enough
-          # either (release notes drafted before tagging would match on the
-          # first attempt and disarm the guard when it is most needed).
-          echo "build number ${BUILD_NUM}"
-          if [ "${RUN_ATTEMPT}" -gt 1 ] && gh release view "v${VERSION}" >/dev/null 2>&1; then
-            echo "release v${VERSION} already exists on run attempt ${RUN_ATTEMPT}; skipping the monotonicity check"
-          else
-            PREV=$(curl -sL --fail --max-time 30 \
-              "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml" \
-              | sed -n 's/.*<sparkle:version>\([0-9][0-9]*\)<.*/\1/p' | head -1) || PREV=""
-
-            if [ -n "$PREV" ] && [ "$BUILD_NUM" -le "$PREV" ]; then
-              echo "::error::build number ${BUILD_NUM} is not greater than the published ${PREV}, so Sparkle would ignore this release. run_number restarts when the workflow is renamed or recreated; if that happened, pin CURRENT_PROJECT_VERSION in this step instead of using run_number."
-              exit 1
+          BUILD_NUM="${{ [invalid URL]_number }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            INPUT_VER="${{ inputs.version }}"
+            if [ -n "$INPUT_VER" ]; then
+              VERSION="${INPUT_VER#v}"
+            else
+              VERSION="0.0.${BUILD_NUM}"
             fi
-            echo "previously published build: ${PREV:-none}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
           fi
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "BUILD_NUMBER=${BUILD_NUM}" >> "$GITHUB_ENV"
-
-      # ── Signing & Notarization Setup ──
-
-      - name: Setup keychain and import certificate
-        env:
-          P12_BASE64: ${{ secrets.DEVELOPER_ID_CERT_P12 }}
-          P12_PASSWORD: ${{ secrets.DEVELOPER_ID_CERT_PASSWORD }}
-        run: scripts/setup-keychain.sh
-
-      - name: Setup notarization credentials
-        env:
-          P8_KEY: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
-          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
-          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
-        run: |
-          set -euo pipefail
-          P8_PATH="$RUNNER_TEMP/api-key.p8"
-          echo "$P8_KEY" > "$P8_PATH"
-          xcrun notarytool store-credentials "ci-notary" \
-            --key "$P8_PATH" --key-id "$KEY_ID" --issuer "$ISSUER_ID"
-          rm -f "$P8_PATH"
-
-      # ── Build ──
+          echo "Building version ${VERSION} (build ${BUILD_NUM})"
 
       - name: Resolve SPM dependencies
         run: |
@@ -113,144 +75,83 @@ jobs:
             -project StandLock.xcodeproj -scheme "$SCHEME" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData"
 
-      - name: Archive
+      - name: Build Release app
         run: |
-          xcodebuild archive \
+          xcodebuild build \
             -project StandLock.xcodeproj \
             -scheme "$SCHEME" \
             -configuration Release \
-            -archivePath "$RUNNER_TEMP/StandLock.xcarchive" \
+            -destination 'generic/platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             MARKETING_VERSION="$VERSION" \
             CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
-            CODE_SIGN_IDENTITY="Developer ID Application" \
-            CODE_SIGN_STYLE="Manual" \
-            DEVELOPMENT_TEAM="$TEAM_ID"
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM=""
 
-      - name: Export archive
+      - name: Prepare export directory
         run: |
-          cat > "$RUNNER_TEMP/export-options.plist" <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-            "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key>
-            <string>developer-id</string>
-            <key>teamID</key>
-            <string>F475N5N7V6</string>
-            <key>signingStyle</key>
-            <string>manual</string>
-            <key>signingCertificate</key>
-            <string>Developer ID Application</string>
-          </dict>
-          </plist>
-          PLIST
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/export"
+          ditto "$RUNNER_TEMP/DerivedData/Build/Products/Release/StandLock.app" \
+            "$RUNNER_TEMP/export/StandLock.app"
 
-          xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/StandLock.xcarchive" \
-            -exportPath "$RUNNER_TEMP/export" \
-            -exportOptionsPlist "$RUNNER_TEMP/export-options.plist"
-
-      - name: Verify the built version matches the tag
+      - name: Verify the built version
         run: |
           set -euo pipefail
           PLIST="$RUNNER_TEMP/export/StandLock.app/Contents/Info.plist"
           BUILT_SHORT=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$PLIST")
           BUILT_BUILD=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$PLIST")
-          BUILT_NAME=$(/usr/libexec/PlistBuddy -c "Print CFBundleDisplayName" "$PLIST")
-          echo "built ${BUILT_NAME} ${BUILT_SHORT} (${BUILT_BUILD})"
+          echo "built ${BUILT_SHORT} (${BUILT_BUILD})"
           if [ "$BUILT_SHORT" != "$VERSION" ]; then
-            echo "::error::app reports ${BUILT_SHORT} but the tag is ${VERSION}"
+            echo "::error::app reports ${BUILT_SHORT} but expected ${VERSION}"
             exit 1
           fi
-          if [ "$BUILT_BUILD" != "$BUILD_NUMBER" ]; then
-            echo "::error::app reports build ${BUILT_BUILD} but the workflow supplied ${BUILD_NUMBER}"
-            exit 1
-          fi
-          if [ -z "$BUILT_NAME" ]; then
-            echo "::error::CFBundleDisplayName is empty; APP_DISPLAY_NAME did not resolve"
-            exit 1
-          fi
-
-      # ── Sign ──
 
       - name: Fix Sparkle framework symlinks
         run: scripts/fix-sparkle-symlinks.sh
 
-      - name: Re-sign app and frameworks
-        run: scripts/resign-app.sh
-
-      - name: Verify entitlements survived the re-sign
+      - name: Ad-hoc sign app and frameworks
         run: |
           set -euo pipefail
           APP="$RUNNER_TEMP/export/StandLock.app"
-          if ! codesign -d --entitlements - "$APP" | grep -q personal-information.calendars; then
-            echo "::error::calendars entitlement missing after re-sign"
-            exit 1
+          if [ -d "$APP/Contents/Frameworks/Sparkle.framework" ]; then
+            codesign --force --deep --sign - "$APP/Contents/Frameworks/Sparkle.framework"
           fi
-
-      # ── Notarize & Package ──
-
-      - name: Notarize app bundle
-        run: |
-          ditto -c -k --keepParent --rsrc --sequesterRsrc \
-            "$RUNNER_TEMP/export/StandLock.app" "$RUNNER_TEMP/StandLock-notarize.zip"
-          xcrun notarytool submit "$RUNNER_TEMP/StandLock-notarize.zip" \
-            --keychain-profile "ci-notary" --wait
-          xcrun stapler staple "$RUNNER_TEMP/export/StandLock.app"
+          codesign --force --sign - \
+            --entitlements StandLock/StandLock.entitlements \
+            "$APP"
 
       - name: Create release DMG
         run: scripts/create-release-dmg.sh
 
-      - name: Notarize and staple DMG
-        run: scripts/notarize.sh
-
       - name: Create DMG checksum
         run: |
           shasum -a 256 "StandLock-${VERSION}.dmg" > "StandLock-${VERSION}.dmg.sha256"
-          SHA256_VALUE=$(awk '{print $1}' "StandLock-${VERSION}.dmg.sha256")
-          echo "SHA256=${SHA256_VALUE}" >> "$GITHUB_ENV"
 
-      - name: Generate Sparkle appcast
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: scripts/generate-appcast.sh
-
-      # ── Release ──
-
-      - name: Extract release notes from CHANGELOG
-        run: |
-          awk '/^## StandLock v'"${VERSION}"'/{found=1} found&&/^## /&&!/^## StandLock v'"${VERSION}"'/{exit} found{print}' \
-            CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
-          if [ ! -s "$RUNNER_TEMP/release-notes.md" ]; then
-            echo "::warning::CHANGELOG.md has no '## StandLock v${VERSION}' section; falling back to generated notes"
-          fi
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StandLock-${{ env.VERSION }}-dmg
+          path: |
+            StandLock-${{ env.VERSION }}.dmg
+            StandLock-${{ env.VERSION }}.dmg.sha256
 
       - name: Create GitHub Release
+        if: github.event_name == 'push' || inputs.create_release == true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -s "$RUNNER_TEMP/release-notes.md" ]; then
-            NOTES_ARGS=(--notes-file "$RUNNER_TEMP/release-notes.md")
-          else
-            NOTES_ARGS=(--generate-notes)
-          fi
-          if gh release view "v${VERSION}" >/dev/null 2>&1; then
-            gh release upload "v${VERSION}" \
+          TAG="v${VERSION}"
+          NOTES="Ad-hoc signed build for personal use. After dragging [invalid URL] into /Applications, run: \`xattr -cr /Applications/Stand[invalid URL]\`"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
               "StandLock-${VERSION}.dmg" \
-              "StandLock-${VERSION}.dmg.sha256" \
-              appcast.xml --clobber
+              "StandLock-${VERSION}.dmg.sha256" --clobber
           else
-            gh release create "v${VERSION}" \
-              --title "StandLock v${VERSION}" \
-              "${NOTES_ARGS[@]}" \
+            gh release create "${TAG}" \
+              --title "StandLock ${TAG}" \
+              --notes "${NOTES}" \
               "StandLock-${VERSION}.dmg" \
-              "StandLock-${VERSION}.dmg.sha256" \
-              appcast.xml
+              "StandLock-${VERSION}.dmg.sha256"
           fi
-
-      - name: Update Homebrew cask
-        env:
-          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
-        run: scripts/update-homebrew-cask.sh
